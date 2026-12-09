@@ -20,6 +20,10 @@ Commonly used multiplexing protocols (HTTP/2, yamux) let the *receiver* tune how
 
 In rammux the *sender* decides, for every frame, which stream may use the memory in the receiver's buffers. Streams get equal shares, a latecomer catches up within a few round trips, and a stream with a slow/stalled reader yields the bandwidth to the others. The cost is some more small packets on connections that carry data in one direction only.
 
+The chart below shows how rammux manages concurrent busy streams when the link BDP exceeds the total memory allowance. The link is 1 Gbit/s with 150 ms RTT (~18 MiB BDP), and every multiplexer may hold 16 MiB of received data for the whole connection. BDP larger than the memory allowance test how efficiently and fairly each multiplexer manages the streams.
+
+![Two uploads on a 1 Gbit/s link, compared across muxers.](assets/two-uploads-1gbit.png)
+
 [TRANSIT_CONTROL.md](TRANSIT_CONTROL.md) explains how it works, with measurements against hyper and yamux.
 
 ## Quick start
