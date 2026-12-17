@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     io,
     num::NonZeroU16,
     pin::Pin,
@@ -28,6 +29,12 @@ use crate::{
 pub mod decoder;
 pub mod encoder;
 
+/// How many frames the codec queues before it writes them.
+pub const WRITE_BATCH_FRAMES: usize = 8;
+
+/// How many bytes of frames the codec queues before it writes them, at most.
+pub const WRITE_BATCH_BYTES: usize = 64 * 1024;
+
 /// rammux frame codec applied to an IO transport.
 ///
 /// Implements [`Stream`] and [`Sink`].
@@ -41,12 +48,17 @@ pub mod encoder;
 ///
 /// # Encoder
 ///
-/// This codec holds at most one frame. It is written to the IO transport completely
-/// (as one `poll_write_vectored` of the header and the payload) before the next frame can be sent.
-/// There is no queue, so the caller decides what goes next.
+/// This codec holds a short queue of frames, and writes all of them with one `poll_write_vectored`
+/// (the headers and the payloads), so that a burst of frames costs one call into the transport.
 ///
-/// The header is encoded when the transport is first asked to write the frame,
-/// and encoded again if the transport accepts nothing, so that the `PING` timestamp
+/// The queue takes a second frame only after the transport has proven that it takes that much:
+/// it may hold twice the bytes that the last write took, if that write took everything it was given,
+/// and at most [`WRITE_BATCH_FRAMES`] frames and [`WRITE_BATCH_BYTES`]. When the transport pushes back,
+/// the codec is back to one frame at a time. So while the transport is the bottleneck, the caller
+/// decides what goes next as late as it can, and a frame that matters waits behind one frame at most.
+///
+/// The header of a frame is encoded when the transport is first asked to write the frame,
+/// and encoded again if the transport accepts none of it, so that the `PING` timestamp
 /// is the time of the first accepted byte.
 ///
 /// A transport without native vectored writes (`is_write_vectored()` is false) gets tokio's default
@@ -56,7 +68,13 @@ pub mod encoder;
 /// returned by the downgrade.
 pub struct RammuxCodec<IO> {
     io: IO,
-    pending: Option<EncoderItem>,
+    /// Frames to write, in order. Only the first one can be partly written.
+    pending: VecDeque<EncoderItem>,
+    /// Bytes of [`Self::pending`] that the transport did not accept yet.
+    pending_bytes: usize,
+    /// How many bytes the queue may hold before it stops taking frames. A queue that is empty always
+    /// takes one frame.
+    batch_budget: usize,
     decoder: DecoderState,
     frame_limit: NonZeroU16,
     clock: Clock,
@@ -68,7 +86,9 @@ impl<IO> RammuxCodec<IO> {
     pub fn new(io: IO, frame_limit: NonZeroU16, inbound_frame_timeout: Duration) -> Self {
         Self {
             io,
-            pending: None,
+            pending: VecDeque::with_capacity(WRITE_BATCH_FRAMES),
+            pending_bytes: 0,
+            batch_budget: 0,
             decoder: Default::default(),
             frame_limit,
             clock: Clock::new(),
@@ -220,28 +240,60 @@ impl<IO> RammuxCodec<IO>
 where
     IO: AsyncWrite + Unpin,
 {
-    /// Writes the pending item (if any) to the transport completely.
-    fn poll_write_pending(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ErrorKind>> {
-        while let Some(item) = &mut self.pending {
-            if item.remaining() == 0 {
-                self.pending = None;
-                break;
-            }
+    /// Returns whether the queue takes another frame before anything is written.
+    fn has_room(&self) -> bool {
+        self.pending.is_empty()
+            || (self.pending.len() < WRITE_BATCH_FRAMES && self.pending_bytes < self.batch_budget)
+    }
 
-            // Until the transport accepts a byte of the frame, the timestamp is whatever the time is now.
-            if item.has_ping() && !item.is_started() {
-                item.stamp(self.clock.micros(Instant::now()));
+    /// Writes the pending frames (if any) to the transport completely.
+    fn poll_write_pending(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ErrorKind>> {
+        while !self.pending.is_empty() {
+            // Until the transport accepts a byte of a frame, its timestamp is whatever the time is now.
+            let mut now = None;
+            for item in &mut self.pending {
+                if item.has_ping() && !item.is_started() {
+                    let now = *now.get_or_insert_with(|| self.clock.micros(Instant::now()));
+                    item.stamp(now);
+                }
             }
-            // The header and the payload go to the transport together. A transport without
+            // The headers and the payloads go to the transport together. A transport without
             // vectored writes gets them one after another, which is the best it can do.
-            let (slices, n_slices) = item.slices();
-            let written = std::task::ready!(
-                Pin::new(&mut self.io).poll_write_vectored(cx, &slices[..n_slices])
-            )?;
+            let mut slices = [io::IoSlice::new(&[]); 2 * WRITE_BATCH_FRAMES];
+            let mut n_slices = 0;
+            for item in &self.pending {
+                let (item_slices, n) = item.slices();
+                slices[n_slices..n_slices + n].copy_from_slice(&item_slices[..n]);
+                n_slices += n;
+            }
+            let written = match Pin::new(&mut self.io).poll_write_vectored(cx, &slices[..n_slices])
+            {
+                Poll::Ready(result) => result?,
+                Poll::Pending => {
+                    self.batch_budget = 0;
+                    return Poll::Pending;
+                },
+            };
             if written == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
-            item.advance(written);
+            assert!(written <= self.pending_bytes, "overflow");
+            self.batch_budget = if written < self.pending_bytes {
+                0
+            } else {
+                written.saturating_mul(2).min(WRITE_BATCH_BYTES)
+            };
+            self.pending_bytes -= written;
+            let mut left = written;
+            while left > 0 {
+                let item = self.pending.front_mut().expect("bytes were written");
+                let take = left.min(item.remaining());
+                item.advance(take);
+                left -= take;
+                if item.remaining() == 0 {
+                    self.pending.pop_front();
+                }
+            }
         }
 
         Poll::Ready(Ok(()))
@@ -255,16 +307,22 @@ where
     type Error = ErrorKind;
 
     fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.get_mut().poll_write_pending(cx)
+        let this = self.get_mut();
+        if this.has_room() {
+            return Poll::Ready(Ok(()));
+        }
+        this.poll_write_pending(cx)
     }
 
     fn start_send(self: Pin<&mut Self>, frame: OutFrame) -> Result<(), Self::Error> {
         let this = self.get_mut();
-        if this.pending.is_some() {
+        if !this.has_room() {
             panic!("frame encoder is busy");
         }
         assert!(!frame.is_empty(), "empty frame");
-        this.pending = Some(EncoderItem::new(frame));
+        let item = EncoderItem::new(frame);
+        this.pending_bytes += item.remaining();
+        this.pending.push_back(item);
         Ok(())
     }
 
@@ -309,7 +367,7 @@ mod tests {
         error::ErrorKind,
         wire::{
             codec::{
-                RammuxCodec,
+                RammuxCodec, WRITE_BATCH_FRAMES,
                 decoder::DecodedFrame,
                 encoder::{OutFrame, OutStream},
             },
@@ -787,12 +845,13 @@ mod tests {
         let bytes = writes.lock().unwrap().concat();
         let frames = decode_all(&bytes).await;
         assert_all_same(&sent(), &frames);
-        // Each frame waits for the one before. The `PING` is first tried after the second write, which ends
-        // the `WINDOW`, and the third write takes its first bytes. The `DATA` is first tried after the fourth,
-        // which ends the `PING`, and the fifth takes its first bytes.
+        // The `PING` is first tried after the second write, which ends the `WINDOW`, and the third write
+        // takes its first bytes. The `DATA` is tried together with the `PING`, because the transport took all
+        // that the second write gave it. The fourth write takes the end of the `PING` and the first bytes
+        // of the `DATA`.
         assert_eq!(
             pings_of(&frames),
-            [clock.micros(writes_at[2]), clock.micros(writes_at[4])]
+            [clock.micros(writes_at[2]), clock.micros(writes_at[3])]
         );
     }
 
@@ -840,5 +899,69 @@ mod tests {
         let writes = writes.lock().unwrap().clone();
         assert!(writes.iter().all(|write| write.len() == 1));
         assert_all_same(&sent(), &decode_all(&writes.concat()).await);
+    }
+
+    /// Sizes of the writes that the transport saw.
+    fn sizes(writes: &Writes) -> Vec<usize> {
+        writes.lock().unwrap().iter().map(Vec::len).collect()
+    }
+
+    /// All the bytes that the transport saw.
+    fn written(writes: &Writes) -> Vec<u8> {
+        writes.lock().unwrap().concat()
+    }
+
+    #[tokio::test]
+    async fn frames_are_written_together_once_the_transport_takes_them() {
+        let (io, writes, _) = MockIo::new(true);
+        let mut codec = codec(io);
+        // A `WINDOW` frame is 8 bytes.
+        let n = u16::try_from(1 + 2 + 4 + 2 * WRITE_BATCH_FRAMES).unwrap();
+        for id in 0..n {
+            codec.feed(window(id)).await.unwrap();
+        }
+        codec.flush().await.unwrap();
+
+        // Each write that is taken whole doubles what the next one may carry, up to the limit of frames.
+        let frames = WRITE_BATCH_FRAMES * 8;
+        assert_eq!(sizes(&writes), [8, 16, 32, frames, frames]);
+        let frames = decode_all(&written(&writes)).await;
+        assert_eq!(frames.len(), usize::from(n));
+    }
+
+    #[tokio::test]
+    async fn a_transport_that_pushes_back_gets_one_frame_at_a_time() {
+        let (io, writes, refuse) = MockIo::new(true);
+        let mut codec = codec(io);
+        for id in 0..3 {
+            codec.feed(window(id)).await.unwrap();
+        }
+        codec.flush().await.unwrap();
+        assert_eq!(sizes(&writes), [8, 16]);
+
+        // The next frame waits for nothing, and the transport refuses it.
+        codec.feed(window(3)).await.unwrap();
+        *refuse.lock().unwrap() = true;
+        assert!(codec.flush().now_or_never().is_none());
+        // Now nothing joins it: the frame is written before the codec takes another one.
+        codec.feed(window(4)).await.unwrap();
+        assert_eq!(sizes(&writes), [8, 16, 8]);
+        codec.flush().await.unwrap();
+        assert_eq!(sizes(&writes), [8, 16, 8, 8]);
+    }
+
+    #[tokio::test]
+    async fn a_partial_write_of_a_batch_resumes_in_place() {
+        let (mut io, writes, _) = MockIo::new(true);
+        io.max_accept = 20;
+        let mut codec = codec(io);
+        for id in 0..6 {
+            codec.feed(window(id)).await.unwrap();
+        }
+        codec.flush().await.unwrap();
+        // One frame, then two. The third write is given three frames, and stops in the middle of the last one.
+        assert_eq!(sizes(&writes), [8, 16, 20, 4]);
+        let frames = decode_all(&written(&writes)).await;
+        assert_all_same(&(0..6).map(window).collect::<Vec<_>>(), &frames);
     }
 }
