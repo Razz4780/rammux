@@ -468,7 +468,7 @@ async fn the_sink_takes_chunks_until_a_base_window_of_bytes_waits() {
     assert!(sink.poll_ready_unpin(&mut cx).is_pending());
 
     // A frame carries bytes of one chunk, and the last one is what the window has left.
-    // The writer is woken as soon as there is room.
+    // The writer is woken when half of the base window is free, not for every chunk that leaves.
     let mut frames = Vec::new();
     let mut woken = Vec::new();
     while let Some(Some((update, _))) = selectors.data.next().now_or_never() {
@@ -476,7 +476,7 @@ async fn the_sink_takes_chunks_until_a_base_window_of_bytes_waits() {
         woken.push(flag.0.load(Ordering::Relaxed));
     }
     assert_eq!(frames, ["abc", "abc", "abc", "abc", "ab"]);
-    assert_eq!(woken, [true; 5]);
+    assert_eq!(woken, [false, false, true, true, true]);
     assert!(sink.poll_ready_unpin(&mut cx).is_ready());
 }
 

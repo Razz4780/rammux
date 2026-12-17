@@ -136,7 +136,8 @@ pub enum SinkClose {
 /// # Backpressure
 ///
 /// The sink takes data while less than the stream's
-/// [`remote_recv_window`](crate::config::RammuxConfig::with_remote_recv_window) waits to be sent.
+/// [`remote_recv_window`](crate::config::RammuxConfig::with_remote_recv_window) waits to be sent. Once it is full,
+/// [`Sink::poll_ready`] returns [`Poll::Ready`] again when half of that has left.
 ///
 /// # Flushing
 ///

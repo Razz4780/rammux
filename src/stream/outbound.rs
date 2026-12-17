@@ -97,6 +97,13 @@ impl SendQueue {
         self.bytes < self.limit
     }
 
+    /// Returns whether a writer that waits for room should be woken: half of the room is free.
+    ///
+    /// A writer woken as soon as there is any room would be woken for every chunk that leaves.
+    fn is_low(&self) -> bool {
+        self.bytes <= self.limit / 2
+    }
+
     /// Takes the queue, and leaves an empty one with the same limit.
     fn take_all(&mut self) -> Self {
         std::mem::replace(self, Self::new_with_limit(self.limit))
@@ -357,7 +364,7 @@ impl OutboundTraffic {
                 };
                 let chunk = ready_data.take(len);
                 // The writer waits for room, or for everything to be sent.
-                if ready_data.has_room() {
+                if ready_data.is_low() {
                     writer.wake();
                 }
                 Poll::Ready((chunk, None))
