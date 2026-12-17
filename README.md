@@ -136,6 +136,8 @@ rammux has no handshake. Both peers create their `RammuxConfig` up front, with o
 
 Every stream may have `local_recv_window` bytes waiting to be read (64 KiB by default), and all streams of a connection share `local_recv_pool` bytes on top of that (4 MiB by default). The memory that a connection uses for received data is bounded by these two.
 
+On the sending side, every stream holds the data that was written and not sent yet: up to 64 KiB by default, see `RammuxSink::write_buffer`.
+
 The pool is also what limits the speed of the connection: about one BDP is enough for full speed without building a queue on the link. See [TRANSIT_CONTROL.md](TRANSIT_CONTROL.md#choosing-the-settings).
 
 ### Keepalive

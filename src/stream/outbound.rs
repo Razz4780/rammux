@@ -50,6 +50,8 @@ enum OutboundState {
         ready_data: SendQueue,
         /// Waits for [`Self::Open::ready_data`] to have room, or to be sent.
         writer: WakerSlot,
+        /// Whether the writer waits for all the data to be sent, and not for room.
+        flushing: bool,
     },
     /// The application closed writing, and `FIN_WRITE` was not handed to the connection yet.
     HalfClosed {
@@ -64,6 +66,9 @@ enum OutboundState {
     Closed { fin_state: FinState, end: WriteEnd },
 }
 
+/// How many bytes a sink lets wait by default, see [`SendQueue`].
+pub const DEFAULT_WRITE_BUFFER: usize = 64 * 1024;
+
 /// Chunks that the application wrote, and that were not sent yet.
 ///
 /// A sink that held one chunk at a time would make the writer and the connection take turns for
@@ -74,17 +79,16 @@ struct SendQueue {
     chunks: VecDeque<Bytes>,
     /// Sum of the lengths of the chunks.
     bytes: usize,
-    /// The application may write while fewer bytes than this wait: the base window of the stream,
-    /// which the stream may always have in flight.
+    /// The application may write while fewer bytes than this wait, or none at all.
     limit: usize,
 }
 
 impl SendQueue {
-    fn new(limit: u32) -> Self {
+    fn new(limit: usize) -> Self {
         Self {
             chunks: VecDeque::new(),
             bytes: 0,
-            limit: usize::try_from(limit).unwrap_or(usize::MAX),
+            limit,
         }
     }
 
@@ -94,7 +98,7 @@ impl SendQueue {
 
     /// Returns whether the application may write another chunk.
     fn has_room(&self) -> bool {
-        self.bytes < self.limit
+        self.bytes == 0 || self.bytes < self.limit
     }
 
     /// Returns whether a writer that waits for room should be woken: half of the room is free.
@@ -106,15 +110,7 @@ impl SendQueue {
 
     /// Takes the queue, and leaves an empty one with the same limit.
     fn take_all(&mut self) -> Self {
-        std::mem::replace(self, Self::new_with_limit(self.limit))
-    }
-
-    fn new_with_limit(limit: usize) -> Self {
-        Self {
-            chunks: VecDeque::new(),
-            bytes: 0,
-            limit,
-        }
+        std::mem::replace(self, Self::new(self.limit))
     }
 
     /// Adds a chunk, which is not empty.
@@ -213,8 +209,9 @@ impl OutboundTraffic {
     pub fn new(frame_limit: NonZeroU16, base_window: u32) -> Self {
         Self {
             state: OutboundState::Open {
-                ready_data: SendQueue::new(base_window),
+                ready_data: SendQueue::new(DEFAULT_WRITE_BUFFER),
                 writer: WakerSlot::default(),
+                flushing: false,
             },
             ledger: Ledger {
                 window: Window::new(base_window),
@@ -240,8 +237,11 @@ impl OutboundTraffic {
     pub fn poll_write_ready(&mut self, waker: &Waker) -> Poll<Result<(), StreamError>> {
         match &mut self.state {
             OutboundState::Open { ready_data, .. } if ready_data.has_room() => Poll::Ready(Ok(())),
-            OutboundState::Open { writer, .. } => {
+            OutboundState::Open {
+                writer, flushing, ..
+            } => {
                 writer.register(waker);
+                *flushing = false;
                 Poll::Pending
             },
             OutboundState::HalfClosed { .. } => Poll::Ready(Err(StreamError::SinkClosed)),
@@ -273,6 +273,15 @@ impl OutboundTraffic {
         }
     }
 
+    /// Sets how many bytes may wait before the application has to wait, see [`SendQueue`].
+    ///
+    /// Does nothing once the application closed writing.
+    pub fn set_write_buffer(&mut self, limit: usize) {
+        if let OutboundState::Open { ready_data, .. } = &mut self.state {
+            ready_data.limit = limit;
+        }
+    }
+
     /// Returns whether everything the application wrote was handed to the connection,
     /// and `FIN_WRITE` too if the application closed writing.
     ///
@@ -280,7 +289,14 @@ impl OutboundTraffic {
     pub fn poll_flushed(&mut self, waker: &Waker) -> Poll<Result<(), StreamError>> {
         match &mut self.state {
             OutboundState::Open { ready_data, .. } if ready_data.is_empty() => Poll::Ready(Ok(())),
-            OutboundState::Open { writer, .. } | OutboundState::HalfClosed { writer, .. } => {
+            OutboundState::Open {
+                writer, flushing, ..
+            } => {
+                writer.register(waker);
+                *flushing = true;
+                Poll::Pending
+            },
+            OutboundState::HalfClosed { writer, .. } => {
                 writer.register(waker);
                 Poll::Pending
             },
@@ -299,7 +315,9 @@ impl OutboundTraffic {
     /// Wakes the `data_task` of the stream if `FIN_WRITE` is due now: no data is left to send.
     pub fn close_writing(&mut self, close: SinkClose, data_task: &AtomicWaker) {
         let (ready_data, writer) = match &mut self.state {
-            OutboundState::Open { ready_data, writer } => (ready_data, writer),
+            OutboundState::Open {
+                ready_data, writer, ..
+            } => (ready_data, writer),
             OutboundState::HalfClosed {
                 ready_data,
                 close: pending,
@@ -355,7 +373,11 @@ impl OutboundTraffic {
     /// Returns [`Poll::Pending`] when there is nothing to send. Registering the waker is up to the caller.
     pub fn poll_update(&mut self, ctx: &mut Ctx<'_>) -> Poll<(Bytes, Option<FinWrite>)> {
         match &mut self.state {
-            OutboundState::Open { ready_data, writer } => {
+            OutboundState::Open {
+                ready_data,
+                writer,
+                flushing,
+            } => {
                 let Some(len) = self
                     .ledger
                     .plan(ctx, ready_data.bytes, ready_data.front_len())
@@ -364,7 +386,12 @@ impl OutboundTraffic {
                 };
                 let chunk = ready_data.take(len);
                 // The writer waits for room, or for everything to be sent.
-                if ready_data.is_low() {
+                let due = if *flushing {
+                    ready_data.is_empty()
+                } else {
+                    ready_data.is_low()
+                };
+                if due {
                     writer.wake();
                 }
                 Poll::Ready((chunk, None))

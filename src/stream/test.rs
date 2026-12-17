@@ -4,7 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    task::Context,
+    task::{Context, Waker},
     time::Duration,
 };
 
@@ -434,8 +434,9 @@ async fn parts_of_a_frame_are_processed_in_protocol_order() {
 async fn a_rejected_write_does_not_lose_the_stream() {
     let (_handle, mut selectors, duplex) = new_stream(0);
     let (mut sink, _stream) = duplex.into_split();
-    sink.start_send_unpin(Bytes::from(vec![b'a'; 14])).unwrap();
-    // Not ready: a base window of bytes waits, and it is not sent yet.
+    sink.write_buffer(0);
+    sink.start_send_unpin(Bytes::from_static(b"a")).unwrap();
+    // Not ready: the first write is not sent yet.
     sink.start_send_unpin(Bytes::from_static(b"b")).unwrap_err();
     drop(sink);
 
@@ -452,31 +453,84 @@ async fn a_rejected_write_does_not_lose_the_stream() {
     );
 }
 
-#[tokio::test]
-async fn the_sink_takes_chunks_until_a_base_window_of_bytes_waits() {
-    let (_handle, mut selectors, duplex) = new_stream(0);
-    let (mut sink, _stream) = duplex.into_split();
+/// A waker that tells whether it was woken.
+fn flag() -> (Arc<Flag>, Waker) {
     let flag = Arc::new(Flag(AtomicBool::new(false)));
     let waker = futures::task::waker(flag.clone());
-    let mut cx = Context::from_waker(&waker);
+    (flag, waker)
+}
 
-    // The base window is 14 bytes: with 12 waiting there is room, with 15 there is none.
-    for _ in 0..5 {
-        assert!(sink.poll_ready_unpin(&mut cx).is_ready());
-        sink.start_send_unpin(Bytes::from_static(b"abc")).unwrap();
-    }
-    assert!(sink.poll_ready_unpin(&mut cx).is_pending());
-
-    // A frame carries bytes of one chunk, and the last one is what the window has left.
-    // The writer is woken when half of the base window is free, not for every chunk that leaves.
+/// Takes the data frames of the stream one by one, and tells after each whether the flag was set.
+fn frames_and_wakes(selectors: &mut Selectors, flag: &Flag) -> (Vec<Bytes>, Vec<bool>) {
     let mut frames = Vec::new();
     let mut woken = Vec::new();
     while let Some(Some((update, _))) = selectors.data.next().now_or_never() {
         frames.push(update.data);
         woken.push(flag.0.load(Ordering::Relaxed));
     }
+    (frames, woken)
+}
+
+#[tokio::test]
+async fn the_sink_takes_chunks_until_its_buffer_is_full() {
+    let (_handle, mut selectors, duplex) = new_stream(0);
+    let (mut sink, _stream) = duplex.into_split();
+    sink.write_buffer(14);
+    let (flag, waker) = flag();
+    let mut cx = Context::from_waker(&waker);
+
+    // With 12 bytes waiting there is room, with 15 there is none.
+    for _ in 0..5 {
+        assert!(sink.poll_ready_unpin(&mut cx).is_ready());
+        sink.start_send_unpin(Bytes::from_static(b"abc")).unwrap();
+    }
+    assert!(sink.poll_ready_unpin(&mut cx).is_pending());
+
+    // A frame carries bytes of one chunk, and the last one is what the window of 14 bytes has left.
+    // The writer is not woken before half of the buffer is free.
+    let (frames, woken) = frames_and_wakes(&mut selectors, &flag);
     assert_eq!(frames, ["abc", "abc", "abc", "abc", "ab"]);
     assert_eq!(woken, [false, false, true, true, true]);
+    assert!(sink.poll_ready_unpin(&mut cx).is_ready());
+}
+
+#[tokio::test]
+async fn a_flush_is_woken_when_nothing_waits() {
+    let (_handle, mut selectors, duplex) = new_stream(0);
+    let (mut sink, _stream) = duplex.into_split();
+    sink.write_buffer(14);
+    let (flag, waker) = flag();
+    let mut cx = Context::from_waker(&waker);
+
+    for _ in 0..4 {
+        sink.start_send_unpin(Bytes::from_static(b"abc")).unwrap();
+    }
+    assert!(sink.poll_flush_unpin(&mut cx).is_pending());
+
+    // Half of the buffer is free after the second frame, but the flush has no use for room.
+    let (frames, woken) = frames_and_wakes(&mut selectors, &flag);
+    assert_eq!(frames, ["abc", "abc", "abc", "abc"]);
+    assert_eq!(woken, [false, false, false, true]);
+    assert!(sink.poll_flush_unpin(&mut cx).is_ready());
+}
+
+#[tokio::test]
+async fn the_write_buffer_is_a_local_setting() {
+    let (_handle, _selectors, duplex) = new_stream(0);
+    let (mut sink, _stream) = duplex.into_split();
+    let (_flag, waker) = flag();
+    let mut cx = Context::from_waker(&waker);
+
+    // The default is 64 KiB, whatever the window of the stream is (14 bytes here).
+    for _ in 0..64 {
+        assert!(sink.poll_ready_unpin(&mut cx).is_ready());
+        sink.start_send_unpin(Bytes::from(vec![0; 1024])).unwrap();
+    }
+    assert!(sink.poll_ready_unpin(&mut cx).is_pending());
+    assert_eq!(sink.stats().unsent, 64 * 1024);
+
+    // A larger buffer makes room at once.
+    sink.write_buffer(64 * 1024 + 1);
     assert!(sink.poll_ready_unpin(&mut cx).is_ready());
 }
 

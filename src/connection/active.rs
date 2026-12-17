@@ -148,6 +148,8 @@ where
             // 4. stream data.
             // What goes first cannot wait behind what goes later,
             // but it rides along if the later frame is going out anyway.
+            // The order holds for the frames that are composed here: a frame that is in the queue
+            // of the codec already stays ahead of every frame composed after it.
             // A window update must not wait behind the data of other streams, because the peer's sender
             // waits for it. Stream control never starves stream data all the same, for two reasons:
             // 1. Credit is bounded by what arrived. A credit frame returns at least `T_c` bytes that the

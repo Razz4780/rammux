@@ -29,10 +29,10 @@ use crate::{
 pub mod decoder;
 pub mod encoder;
 
-/// How many frames the codec queues before it writes them.
+/// How many frames the codec queues before it writes them, at most.
 pub const WRITE_BATCH_FRAMES: usize = 8;
 
-/// How many bytes of frames the codec queues before it writes them, at most.
+/// The codec takes no more frames into its queue once the queue holds this many bytes.
 pub const WRITE_BATCH_BYTES: usize = 64 * 1024;
 
 /// rammux frame codec applied to an IO transport.
@@ -51,11 +51,14 @@ pub const WRITE_BATCH_BYTES: usize = 64 * 1024;
 /// This codec holds a short queue of frames, and writes all of them with one `poll_write_vectored`
 /// (the headers and the payloads), so that a burst of frames costs one call into the transport.
 ///
-/// The queue takes a second frame only after the transport has proven that it takes that much:
-/// it may hold twice the bytes that the last write took, if that write took everything it was given,
-/// and at most [`WRITE_BATCH_FRAMES`] frames and [`WRITE_BATCH_BYTES`]. When the transport pushes back,
-/// the codec is back to one frame at a time. So while the transport is the bottleneck, the caller
-/// decides what goes next as late as it can, and a frame that matters waits behind one frame at most.
+/// The queue grows with what the transport takes. After a write that the transport took whole,
+/// the queue takes frames until it holds twice the bytes of that write, so it can end up one frame
+/// above that. It never takes a frame once it holds [`WRITE_BATCH_FRAMES`] frames or [`WRITE_BATCH_BYTES`].
+/// After a write that the transport refused or took in part, the queue takes one frame at a time.
+///
+/// Frames are written in the order they were queued. A frame that becomes due while the transport
+/// is blocked waits behind what was queued before the transport pushed back, which is
+/// [`WRITE_BATCH_FRAMES`] frames at most.
 ///
 /// The header of a frame is encoded when the transport is first asked to write the frame,
 /// and encoded again if the transport accepts none of it, so that the `PING` timestamp

@@ -54,6 +54,11 @@ impl RammuxDuplex {
     pub fn on_close(&mut self, close: SinkClose) {
         self.sink.on_close(close);
     }
+
+    /// Sets how many bytes the sink holds before it stops taking more, see [`RammuxSink::write_buffer`].
+    pub fn write_buffer(&mut self, bytes: usize) {
+        self.sink.write_buffer(bytes);
+    }
 }
 
 impl fmt::Debug for RammuxDuplex {
@@ -130,14 +135,18 @@ pub enum SinkClose {
 /// [`Sink::poll_flush`] and [`Sink::poll_close`]. The reason is returned as a [`StreamError`].
 ///
 /// After an explicit close completed, writing returns [`StreamError::SinkClosed`]. Flushing and closing
-/// return `Ok`. [`Sink::start_send`] before [`Sink::poll_ready`] returned [`Poll::Ready`] returns
-/// [`StreamError::SinkNotReady`], and the sink can still be used.
+/// return `Ok`. [`Sink::start_send`] on a sink that is full returns [`StreamError::SinkNotReady`],
+/// and the sink can still be used.
 ///
 /// # Backpressure
 ///
-/// The sink takes data while less than the stream's
-/// [`remote_recv_window`](crate::config::RammuxConfig::with_remote_recv_window) waits to be sent. Once it is full,
-/// [`Sink::poll_ready`] returns [`Poll::Ready`] again when half of that has left.
+/// The sink holds the data that was written and not sent yet. It takes more while less than its
+/// [write buffer](Self::write_buffer) waits (64 KiB by default), and it always takes an item when nothing waits.
+/// Once the sink is full, the task that waits in [`Sink::poll_ready`] is woken when half of the buffer is free.
+///
+/// [`SinkExt::send`] flushes after every item, and a flush completes when nothing waits, so a writer
+/// that uses it never has more than one item in the sink. A writer of many small items does less work
+/// with [`SinkExt::feed`] or [`SinkExt::send_all`].
 ///
 /// # Flushing
 ///
@@ -161,6 +170,19 @@ impl RammuxSink {
     /// Returns where the bytes of the stream are, see [`StreamStats`].
     pub fn stats(&self) -> StreamStats {
         self.shared.lock().stats()
+    }
+
+    /// Sets how many bytes the sink holds before it stops taking more.
+    ///
+    /// The default is 64 KiB. [`Sink::poll_ready`] is ready while fewer bytes than this wait to be sent,
+    /// so the sink holds this much and one item on top at most. With 0, the sink takes one item at a time.
+    ///
+    /// This is a local setting, the peer does not see it. A larger buffer lets the writer hand over more
+    /// data every time it runs, at the cost of the memory.
+    ///
+    /// Once writing is closed, this method does nothing.
+    pub fn write_buffer(&mut self, bytes: usize) {
+        self.shared.lock().outbound.set_write_buffer(bytes);
     }
 
     /// Sets how the sink closes writing, in [`Sink::poll_close`] and when it is dropped.
