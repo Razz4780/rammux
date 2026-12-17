@@ -434,8 +434,8 @@ async fn parts_of_a_frame_are_processed_in_protocol_order() {
 async fn a_rejected_write_does_not_lose_the_stream() {
     let (_handle, mut selectors, duplex) = new_stream(0);
     let (mut sink, _stream) = duplex.into_split();
-    sink.start_send_unpin(Bytes::from_static(b"a")).unwrap();
-    // Not ready: the first write is not sent yet.
+    sink.start_send_unpin(Bytes::from(vec![b'a'; 14])).unwrap();
+    // Not ready: a base window of bytes waits, and it is not sent yet.
     sink.start_send_unpin(Bytes::from_static(b"b")).unwrap_err();
     drop(sink);
 
@@ -450,6 +450,34 @@ async fn a_rejected_write_does_not_lose_the_stream() {
         !flags.abort && !flags.reset,
         "a dropped sink closes cleanly"
     );
+}
+
+#[tokio::test]
+async fn the_sink_takes_chunks_until_a_base_window_of_bytes_waits() {
+    let (_handle, mut selectors, duplex) = new_stream(0);
+    let (mut sink, _stream) = duplex.into_split();
+    let flag = Arc::new(Flag(AtomicBool::new(false)));
+    let waker = futures::task::waker(flag.clone());
+    let mut cx = Context::from_waker(&waker);
+
+    // The base window is 14 bytes: with 12 waiting there is room, with 15 there is none.
+    for _ in 0..5 {
+        assert!(sink.poll_ready_unpin(&mut cx).is_ready());
+        sink.start_send_unpin(Bytes::from_static(b"abc")).unwrap();
+    }
+    assert!(sink.poll_ready_unpin(&mut cx).is_pending());
+
+    // A frame carries bytes of one chunk, and the last one is what the window has left.
+    // The writer is woken as soon as there is room.
+    let mut frames = Vec::new();
+    let mut woken = Vec::new();
+    while let Some(Some((update, _))) = selectors.data.next().now_or_never() {
+        frames.push(update.data);
+        woken.push(flag.0.load(Ordering::Relaxed));
+    }
+    assert_eq!(frames, ["abc", "abc", "abc", "abc", "ab"]);
+    assert_eq!(woken, [true; 5]);
+    assert!(sink.poll_ready_unpin(&mut cx).is_ready());
 }
 
 #[tokio::test]

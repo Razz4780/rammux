@@ -372,7 +372,9 @@ async fn start_send_without_readiness() {
         .unwrap()
         .unwrap()
         .into_split();
-    sink.start_send_unpin(Bytes::from_static(b"a")).unwrap();
+    // The sink takes writes until a base window of bytes waits.
+    let mut written = vec![b'a'; 1024];
+    sink.start_send_unpin(Bytes::from(written.clone())).unwrap();
     // The connection did not take the first write yet.
     assert_eq!(
         sink.start_send_unpin(Bytes::from_static(b"b")),
@@ -382,10 +384,12 @@ async fn start_send_without_readiness() {
     pair.drive(futures::future::poll_fn(|cx| sink.poll_ready_unpin(cx)))
         .unwrap();
     sink.start_send_unpin(Bytes::from_static(b"b")).unwrap();
-    pair.drive(sink.close()).unwrap();
+    // The close completes only while B reads: the writes are more than its window.
+    drop(sink);
     pair.run();
     let mut b = pair.b.inbound.pop().unwrap();
-    assert_eq!(read_to_end(&mut b, || pair.run()), (b"ab".to_vec(), None));
+    written.push(b'b');
+    assert_eq!(read_to_end(&mut b, || pair.run()), (written, None));
 }
 
 #[tokio::test(start_paused = true)]

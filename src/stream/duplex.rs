@@ -133,6 +133,11 @@ pub enum SinkClose {
 /// return `Ok`. [`Sink::start_send`] before [`Sink::poll_ready`] returned [`Poll::Ready`] returns
 /// [`StreamError::SinkNotReady`], and the sink can still be used.
 ///
+/// # Backpressure
+///
+/// The sink takes data while less than the stream's
+/// [`remote_recv_window`](crate::config::RammuxConfig::with_remote_recv_window) waits to be sent.
+///
 /// # Flushing
 ///
 /// [`Sink::poll_flush`] and [`Sink::poll_close`] return `Ok` as soon as all pending data and flags
