@@ -66,8 +66,11 @@ enum OutboundState {
     Closed { fin_state: FinState, end: WriteEnd },
 }
 
-/// How many bytes a sink lets wait by default, see [`SendQueue`].
-pub const DEFAULT_WRITE_BUFFER: usize = 64 * 1024;
+/// How many frames of the largest size a sink lets wait by default, see [`SendQueue`].
+///
+/// The writer of a full sink is woken when half of the limit is free. With four frames, two are
+/// left for the stream to send before the writer brings more, so the frames stay full.
+const DEFAULT_WRITE_BUFFER_FRAMES: usize = 4;
 
 /// Chunks that the application wrote, and that were not sent yet.
 ///
@@ -225,7 +228,9 @@ impl OutboundTraffic {
     pub fn new(frame_limit: NonZeroU16, base_window: u32) -> Self {
         Self {
             state: OutboundState::Open {
-                ready_data: SendQueue::new(DEFAULT_WRITE_BUFFER),
+                ready_data: SendQueue::new(
+                    DEFAULT_WRITE_BUFFER_FRAMES * usize::from(frame_limit.get()),
+                ),
                 writer: WakerSlot::default(),
                 flushing: false,
             },

@@ -141,16 +141,19 @@ pub enum SinkClose {
 /// # Backpressure
 ///
 /// The sink holds the data that was written and not sent yet. It takes more while less than its
-/// [write buffer](Self::write_buffer) waits (64 KiB by default), and it always takes an item when nothing waits.
-/// Once the sink is full, the task that waits in [`Sink::poll_ready`] is woken when half of the buffer is free.
+/// [write buffer](Self::write_buffer) waits (four frames by default), and it always takes an item when
+/// nothing waits. Once the sink is full, the task that waits in [`Sink::poll_ready`] is woken when half
+/// of the buffer is free.
 ///
 /// Items that wait together are sent together: a frame carries the bytes of as many items as fit in it.
 /// The reader on the other side gets the bytes in order, and not the items as they were written.
 ///
 /// [`SinkExt::send`] flushes after every item, and a flush completes when nothing waits, so a writer
-/// that uses it never has more than one item in the sink. Every item is then a frame of its own.
-/// A writer of items smaller than the frame limit should use [`SinkExt::feed`] or [`SinkExt::send_all`]:
-/// it does less work, and it gets the same share of the connection as a stream that writes large items.
+/// that uses it never has more than one item in the sink. Its frames are never larger than its items,
+/// and the stream has nothing to send every time the item is gone. Next to streams that keep their sinks
+/// filled, such a stream gets a smaller share of the connection, and a much smaller one if its items are
+/// smaller than the frame limit. A writer of bulk data should use [`SinkExt::feed`] or [`SinkExt::send_all`],
+/// and flush when the data must go out now.
 ///
 /// # Flushing
 ///
@@ -178,11 +181,14 @@ impl RammuxSink {
 
     /// Sets how many bytes the sink holds before it stops taking more.
     ///
-    /// The default is 64 KiB. [`Sink::poll_ready`] is ready while fewer bytes than this wait to be sent,
-    /// so the sink holds this much and one item on top at most. With 0, the sink takes one item at a time.
+    /// The default is four times the frame limit: 64 KiB with the default frame limit.
+    /// [`Sink::poll_ready`] is ready while fewer bytes than this wait to be sent, so the sink holds
+    /// this much and one item on top at most. With 0, the sink takes one item at a time.
     ///
     /// This is a local setting, the peer does not see it. A larger buffer lets the writer hand over more
-    /// data every time it runs, at the cost of the memory.
+    /// data every time it runs, at the cost of the memory. A buffer of less than a few frames costs
+    /// a writer of small items a part of its share: the stream sends frames that are not full
+    /// while its writer brings more.
     ///
     /// Once writing is closed, this method does nothing.
     pub fn write_buffer(&mut self, bytes: usize) {

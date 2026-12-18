@@ -696,6 +696,28 @@ async fn the_shares_of_streams_do_not_follow_the_size_of_their_writes() {
     assert!((0.9..1.1).contains(&ratio), "big {big} small {small}");
 }
 
+#[rstest::rstest]
+#[case(2 * 1024, 2 * 1024)]
+#[case(64 * 1024, 2 * 1024)]
+#[tokio::test(start_paused = true)]
+async fn the_sink_holds_enough_for_full_frames_with_a_large_frame_limit(
+    #[case] first: usize,
+    #[case] second: usize,
+) {
+    let mut config = config();
+    config.frame_limit = NonZeroU16::new(48 * 1024).unwrap();
+    let mut rig = Rig::new(MBIT, RTT, config);
+    rig.bulk_feeding(first).await;
+    rig.bulk_feeding(second).await;
+
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let before = (rig.bytes(0), rig.bytes(1));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let (first, second) = (rig.bytes(0) - before.0, rig.bytes(1) - before.1);
+    let ratio = first as f64 / second as f64;
+    assert!((0.9..1.1).contains(&ratio), "first {first} second {second}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_writer_that_flushes_every_small_write_gets_a_smaller_share() {
     // A flush completes when nothing waits in the sink, so the sink of a writer that flushes after

@@ -148,7 +148,7 @@ TCP makes them, for every multiplexer.
 ## Costs
 
 - **A latecomer needs a moment.** Next to a stream that holds the pool, a new stream reached 40% of the 300 Mbit/s link after 1.25 s. hyper's adaptive window needed 0.25 s, yamux never got there.
-- **A flush after every small write costs a share.** A turn moves one frame, and a frame holds the writes that wait in the sink together. A writer that flushes after every write has one write in the sink at a time. If its writes are smaller than `frame_limit`, it gets a proportionally smaller share next to a stream that fills its frames.
+- **A flush after every write costs a share.** A turn moves one frame, and a frame holds the writes that wait in the sink together. A writer that flushes after every write has one write in the sink at a time, and its stream has nothing to send until the next write comes. Next to streams that keep their sinks filled, it gets a smaller share. If its writes are smaller than `frame_limit`, its frames are smaller too, and the share shrinks in proportion.
 - **More small packets when data flows one way.** The receiver returns credit for every `T_c` that its reader consumes. Once it has measured the round trip, each side adds a `PING` to its data or credit at most every eighth of it, and the other side answers with a `PONG`. When the other direction has data, they ride along. When it has none, they are packets of their own.
 
 ## Choosing the settings

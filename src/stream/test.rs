@@ -518,22 +518,23 @@ async fn a_flush_is_woken_when_nothing_waits() {
 }
 
 #[tokio::test]
-async fn the_write_buffer_is_a_local_setting() {
+async fn the_write_buffer_is_four_frames_by_default() {
     let (_handle, _selectors, duplex) = new_stream(0);
     let (mut sink, _stream) = duplex.into_split();
     let (_flag, waker) = flag();
     let mut cx = Context::from_waker(&waker);
 
-    // The default is 64 KiB, whatever the window of the stream is (14 bytes here).
-    for _ in 0..64 {
+    // The frame limit is 8 bytes. The window of the stream (14 bytes) does not matter.
+    for _ in 0..4 {
         assert!(sink.poll_ready_unpin(&mut cx).is_ready());
-        sink.start_send_unpin(Bytes::from(vec![0; 1024])).unwrap();
+        sink.start_send_unpin(Bytes::from_static(b"abcdefgh"))
+            .unwrap();
     }
     assert!(sink.poll_ready_unpin(&mut cx).is_pending());
-    assert_eq!(sink.stats().unsent, 64 * 1024);
+    assert_eq!(sink.stats().unsent, 32);
 
     // A larger buffer makes room at once.
-    sink.write_buffer(64 * 1024 + 1);
+    sink.write_buffer(33);
     assert!(sink.poll_ready_unpin(&mut cx).is_ready());
 }
 

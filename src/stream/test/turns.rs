@@ -802,7 +802,7 @@ async fn the_advance_stays_within_its_bounds_whatever_the_streams_do() {
         let s = streams[(next() % 6) as usize];
         match next() % 8 {
             0..=2 if !closed[s] => {
-                // A write is only possible when the previous one went out.
+                // A sink that is full has bytes in flight: a stream with nothing in flight sends at once.
                 let ready = bed.streams[s]
                     .duplex
                     .feed(Bytes::from(vec![1; 1 + (next() % 40) as usize]))
