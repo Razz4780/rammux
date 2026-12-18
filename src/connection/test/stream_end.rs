@@ -372,6 +372,8 @@ async fn start_send_without_readiness() {
         .unwrap()
         .unwrap()
         .into_split();
+    // The sink holds one write at a time.
+    sink.write_buffer(0);
     sink.start_send_unpin(Bytes::from_static(b"a")).unwrap();
     // The connection did not take the first write yet.
     assert_eq!(

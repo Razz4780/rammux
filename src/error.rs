@@ -131,8 +131,8 @@ pub enum StreamError {
     /// The sink was closed. Flushing and closing it again succeed, writing to it fails.
     #[error("the sink is closed")]
     SinkClosed,
-    /// [`Sink::start_send`](futures::Sink::start_send) was called before
-    /// [`Sink::poll_ready`](futures::Sink::poll_ready) returned [`Poll::Ready`](std::task::Poll::Ready).
+    /// [`Sink::start_send`](futures::Sink::start_send) was called on a sink that is full:
+    /// [`Sink::poll_ready`](futures::Sink::poll_ready) would not return [`Poll::Ready`](std::task::Poll::Ready).
     ///
     /// The data was not taken, and the sink can still be used.
     #[error("the sink is not ready")]

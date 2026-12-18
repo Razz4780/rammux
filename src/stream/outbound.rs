@@ -1,6 +1,7 @@
 //! The sending direction of a stream.
 
 use std::{
+    collections::VecDeque,
     num::{NonZeroU16, NonZeroU32},
     task::{Poll, Waker},
 };
@@ -46,14 +47,16 @@ enum OutboundState {
     /// The application may write.
     Open {
         /// Data written by the application and not sent yet.
-        ready_data: Bytes,
-        /// Waits for [`Self::Open::ready_data`] to be sent.
+        ready_data: SendQueue,
+        /// Waits for [`Self::Open::ready_data`] to have room, or to be sent.
         writer: WakerSlot,
+        /// Whether the writer waits for all the data to be sent, and not for room.
+        flushing: bool,
     },
     /// The application closed writing, and `FIN_WRITE` was not handed to the connection yet.
     HalfClosed {
         /// Data to send before `FIN_WRITE`, if any. Always empty unless the close is [`SinkClose::Clean`].
-        ready_data: Bytes,
+        ready_data: SendQueue,
         /// Waits for `FIN_WRITE` to be sent.
         writer: WakerSlot,
         /// What `FIN_WRITE` says.
@@ -61,6 +64,85 @@ enum OutboundState {
     },
     /// Nothing more will be sent but `FIN_WRITE`, if it was not sent yet.
     Closed { fin_state: FinState, end: WriteEnd },
+}
+
+/// How many bytes a sink lets wait by default, see [`SendQueue`].
+pub const DEFAULT_WRITE_BUFFER: usize = 64 * 1024;
+
+/// Chunks that the application wrote, and that were not sent yet.
+///
+/// A sink that held one chunk at a time would make the writer and the connection take turns for
+/// every frame: the writer waits for the connection to send the chunk, and the connection waits for
+/// the writer to bring the next one. With a few chunks waiting, the connection sends all that the
+/// peer's credit allows in one go, and the writer brings several chunks when it is woken.
+struct SendQueue {
+    chunks: VecDeque<Bytes>,
+    /// Sum of the lengths of the chunks.
+    bytes: usize,
+    /// The application may write while fewer bytes than this wait, or none at all.
+    limit: usize,
+}
+
+impl SendQueue {
+    fn new(limit: usize) -> Self {
+        Self {
+            chunks: VecDeque::new(),
+            bytes: 0,
+            limit,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.bytes == 0
+    }
+
+    /// Returns whether the application may write another chunk.
+    fn has_room(&self) -> bool {
+        self.bytes == 0 || self.bytes < self.limit
+    }
+
+    /// Returns whether a writer that waits for room should be woken: half of the room is free.
+    ///
+    /// A writer woken as soon as there is any room would be woken for every chunk that leaves.
+    fn is_low(&self) -> bool {
+        self.bytes <= self.limit / 2
+    }
+
+    /// Takes the queue, and leaves an empty one with the same limit.
+    fn take_all(&mut self) -> Self {
+        std::mem::replace(self, Self::new(self.limit))
+    }
+
+    /// Adds a chunk, which is not empty.
+    fn push(&mut self, chunk: Bytes) {
+        self.bytes += chunk.len();
+        self.chunks.push_back(chunk);
+    }
+
+    /// Returns the length of the first chunk, 0 if there is none.
+    fn front_len(&self) -> usize {
+        self.chunks.front().map_or(0, Bytes::len)
+    }
+
+    /// Takes `len` bytes from the first chunk, which has at least as many.
+    fn take(&mut self, len: usize) -> Bytes {
+        let front = self
+            .chunks
+            .front_mut()
+            .expect("there is a chunk to take from");
+        let taken = if front.len() == len {
+            self.chunks.pop_front().expect("the queue has a front")
+        } else {
+            front.split_to(len)
+        };
+        self.bytes -= len;
+        taken
+    }
+
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.bytes = 0;
+    }
 }
 
 /// Why the sending direction of a stream is closed.
@@ -127,8 +209,9 @@ impl OutboundTraffic {
     pub fn new(frame_limit: NonZeroU16, base_window: u32) -> Self {
         Self {
             state: OutboundState::Open {
-                ready_data: Bytes::new(),
+                ready_data: SendQueue::new(DEFAULT_WRITE_BUFFER),
                 writer: WakerSlot::default(),
+                flushing: false,
             },
             ledger: Ledger {
                 window: Window::new(base_window),
@@ -153,9 +236,12 @@ impl OutboundTraffic {
     /// Returns whether the application can write.
     pub fn poll_write_ready(&mut self, waker: &Waker) -> Poll<Result<(), StreamError>> {
         match &mut self.state {
-            OutboundState::Open { ready_data, .. } if ready_data.is_empty() => Poll::Ready(Ok(())),
-            OutboundState::Open { writer, .. } => {
+            OutboundState::Open { ready_data, .. } if ready_data.has_room() => Poll::Ready(Ok(())),
+            OutboundState::Open {
+                writer, flushing, ..
+            } => {
                 writer.register(waker);
+                *flushing = false;
                 Poll::Pending
             },
             OutboundState::HalfClosed { .. } => Poll::Ready(Err(StreamError::SinkClosed)),
@@ -165,21 +251,34 @@ impl OutboundTraffic {
 
     /// Takes data from the application. The direction must be [ready](Self::poll_write_ready).
     ///
-    /// Wakes the `data_task` of the stream, which sends the data.
+    /// Wakes the `data_task` of the stream, which sends the data, unless data was waiting already:
+    /// the task then knows that there is data, and waits for something else.
     pub fn write(&mut self, data: Bytes, data_task: &AtomicWaker) -> Result<(), StreamError> {
         match &mut self.state {
-            OutboundState::Open { ready_data, .. } if !ready_data.is_empty() => {
+            OutboundState::Open { ready_data, .. } if !ready_data.has_room() => {
                 Err(StreamError::SinkNotReady)
             },
             OutboundState::Open { ready_data, .. } => {
                 if !data.is_empty() {
-                    *ready_data = data;
-                    data_task.wake();
+                    let was_empty = ready_data.is_empty();
+                    ready_data.push(data);
+                    if was_empty {
+                        data_task.wake();
+                    }
                 }
                 Ok(())
             },
             OutboundState::HalfClosed { .. } => Err(StreamError::SinkClosed),
             OutboundState::Closed { end, .. } => Err(end.write_error()),
+        }
+    }
+
+    /// Sets how many bytes may wait before the application has to wait, see [`SendQueue`].
+    ///
+    /// Does nothing once the application closed writing.
+    pub fn set_write_buffer(&mut self, limit: usize) {
+        if let OutboundState::Open { ready_data, .. } = &mut self.state {
+            ready_data.limit = limit;
         }
     }
 
@@ -190,7 +289,14 @@ impl OutboundTraffic {
     pub fn poll_flushed(&mut self, waker: &Waker) -> Poll<Result<(), StreamError>> {
         match &mut self.state {
             OutboundState::Open { ready_data, .. } if ready_data.is_empty() => Poll::Ready(Ok(())),
-            OutboundState::Open { writer, .. } | OutboundState::HalfClosed { writer, .. } => {
+            OutboundState::Open {
+                writer, flushing, ..
+            } => {
+                writer.register(waker);
+                *flushing = true;
+                Poll::Pending
+            },
+            OutboundState::HalfClosed { writer, .. } => {
                 writer.register(waker);
                 Poll::Pending
             },
@@ -209,14 +315,16 @@ impl OutboundTraffic {
     /// Wakes the `data_task` of the stream if `FIN_WRITE` is due now: no data is left to send.
     pub fn close_writing(&mut self, close: SinkClose, data_task: &AtomicWaker) {
         let (ready_data, writer) = match &mut self.state {
-            OutboundState::Open { ready_data, writer } => (ready_data, writer),
+            OutboundState::Open {
+                ready_data, writer, ..
+            } => (ready_data, writer),
             OutboundState::HalfClosed {
                 ready_data,
                 close: pending,
                 ..
             } => {
                 if close != SinkClose::Clean {
-                    *ready_data = Bytes::new();
+                    ready_data.clear();
                     *pending = close;
                     data_task.wake();
                 }
@@ -225,7 +333,7 @@ impl OutboundTraffic {
             OutboundState::Closed { .. } => return,
         };
         if close != SinkClose::Clean {
-            *ready_data = Bytes::new();
+            ready_data.clear();
         }
         if ready_data.is_empty() {
             data_task.wake();
@@ -233,7 +341,7 @@ impl OutboundTraffic {
         // The close completes only once `FIN_WRITE` is handed to the connection, and not when the data is:
         // a downgrade right after the close must not cut `FIN_WRITE` off.
         self.state = OutboundState::HalfClosed {
-            ready_data: std::mem::take(ready_data),
+            ready_data: ready_data.take_all(),
             writer: std::mem::take(writer),
             close,
         };
@@ -248,7 +356,7 @@ impl OutboundTraffic {
     pub fn unsent(&self) -> u64 {
         match &self.state {
             OutboundState::Open { ready_data, .. }
-            | OutboundState::HalfClosed { ready_data, .. } => ready_data.len() as u64,
+            | OutboundState::HalfClosed { ready_data, .. } => ready_data.bytes as u64,
             OutboundState::Closed { .. } => 0,
         }
     }
@@ -265,12 +373,25 @@ impl OutboundTraffic {
     /// Returns [`Poll::Pending`] when there is nothing to send. Registering the waker is up to the caller.
     pub fn poll_update(&mut self, ctx: &mut Ctx<'_>) -> Poll<(Bytes, Option<FinWrite>)> {
         match &mut self.state {
-            OutboundState::Open { ready_data, writer } => {
-                let Some(len) = self.ledger.plan(ctx, ready_data.len()) else {
+            OutboundState::Open {
+                ready_data,
+                writer,
+                flushing,
+            } => {
+                let Some(len) = self
+                    .ledger
+                    .plan(ctx, ready_data.bytes, ready_data.front_len())
+                else {
                     return Poll::Pending;
                 };
-                let chunk = ready_data.split_to(len);
-                if ready_data.is_empty() {
+                let chunk = ready_data.take(len);
+                // The writer waits for room, or for everything to be sent.
+                let due = if *flushing {
+                    ready_data.is_empty()
+                } else {
+                    ready_data.is_low()
+                };
+                if due {
                     writer.wake();
                 }
                 Poll::Ready((chunk, None))
@@ -285,10 +406,13 @@ impl OutboundTraffic {
                 let chunk = if ready_data.is_empty() {
                     Bytes::new()
                 } else {
-                    let Some(len) = self.ledger.plan(ctx, ready_data.len()) else {
+                    let Some(len) = self
+                        .ledger
+                        .plan(ctx, ready_data.bytes, ready_data.front_len())
+                    else {
                         return Poll::Pending;
                     };
-                    let chunk = ready_data.split_to(len);
+                    let chunk = ready_data.take(len);
                     if !ready_data.is_empty() {
                         return Poll::Ready((chunk, None));
                     }
@@ -455,8 +579,9 @@ struct Ledger {
 
 impl Ledger {
     /// Decides how many of the `waiting` bytes the stream sends now, and accounts for them.
+    /// The first `chunk` of them can go into one frame.
     ///
-    /// With `base_room = max(0, B - unacked)` and `full = min(frame_limit, waiting)`:
+    /// With `base_room = max(0, B - unacked)` and `full = min(frame_limit, chunk)`:
     ///
     /// 1. Nothing waits: nothing to send.
     /// 2. `full` fits in the base window: send it, no turn needed.
@@ -478,7 +603,7 @@ impl Ledger {
     ///
     /// A frame is whatever fits. Waiting for a whole frame would let residue of credit, a small
     /// pool or a small window block a stream that has room.
-    fn plan(&mut self, ctx: &mut Ctx<'_>, waiting: usize) -> Option<usize> {
+    fn plan(&mut self, ctx: &mut Ctx<'_>, waiting: usize, chunk: usize) -> Option<usize> {
         let waiting = waiting as u64;
         if waiting == 0 {
             ctx.flow.pass_turn(ctx.me);
@@ -492,7 +617,8 @@ impl Ledger {
         }
 
         let base_room = self.window.base_room();
-        let full = self.frame_limit.min(waiting);
+        // A frame carries bytes of one chunk.
+        let full = self.frame_limit.min(chunk as u64);
         if base_room >= full {
             self.window.add(&mut ctx.flow.tx_pool, full);
             return Some(to_len(full));
