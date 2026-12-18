@@ -4,7 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    task::Context,
+    task::{Context, Waker},
     time::Duration,
 };
 
@@ -434,6 +434,7 @@ async fn parts_of_a_frame_are_processed_in_protocol_order() {
 async fn a_rejected_write_does_not_lose_the_stream() {
     let (_handle, mut selectors, duplex) = new_stream(0);
     let (mut sink, _stream) = duplex.into_split();
+    sink.write_buffer(0);
     sink.start_send_unpin(Bytes::from_static(b"a")).unwrap();
     // Not ready: the first write is not sent yet.
     sink.start_send_unpin(Bytes::from_static(b"b")).unwrap_err();
@@ -450,6 +451,277 @@ async fn a_rejected_write_does_not_lose_the_stream() {
         !flags.abort && !flags.reset,
         "a dropped sink closes cleanly"
     );
+}
+
+/// A write buffer with room for several small items. With the frame limit of 8 bytes,
+/// the default has room for one.
+const ROOMY: usize = 1024;
+
+/// What an item that waits in a sink counts on top of its length.
+const HANDLE: usize = size_of::<Bytes>();
+
+/// A waker that tells whether it was woken.
+fn flag() -> (Arc<Flag>, Waker) {
+    let flag = Arc::new(Flag(AtomicBool::new(false)));
+    let waker = futures::task::waker(flag.clone());
+    (flag, waker)
+}
+
+/// Takes the data frames of the stream one by one, and tells after each whether the flag was set.
+fn frames_and_wakes(selectors: &mut Selectors, flag: &Flag) -> (Vec<Bytes>, Vec<bool>) {
+    let mut frames = Vec::new();
+    let mut woken = Vec::new();
+    while let Some(Some((update, _))) = selectors.data.next().now_or_never() {
+        frames.push(update.data);
+        woken.push(flag.0.load(Ordering::Relaxed));
+    }
+    (frames, woken)
+}
+
+#[tokio::test]
+async fn the_sink_takes_chunks_until_its_buffer_is_full() {
+    let (_handle, mut selectors, duplex) = new_stream(0);
+    let (mut sink, _stream) = duplex.into_split();
+    // Room for 14 bytes in five items.
+    sink.write_buffer(14 + 5 * HANDLE);
+    let (flag, waker) = flag();
+    let mut cx = Context::from_waker(&waker);
+
+    // With 12 bytes waiting there is room, with 20 there is none.
+    for _ in 0..4 {
+        assert!(sink.poll_ready_unpin(&mut cx).is_ready());
+        sink.start_send_unpin(Bytes::from_static(b"abc")).unwrap();
+    }
+    assert!(sink.poll_ready_unpin(&mut cx).is_ready());
+    sink.start_send_unpin(Bytes::from_static(b"defghijk"))
+        .unwrap();
+    assert!(sink.poll_ready_unpin(&mut cx).is_pending());
+
+    // The first frame leaves 12 bytes in three items, the second one 6 bytes in one item.
+    // The writer is not woken before half of the buffer is free.
+    let (frames, woken) = frames_and_wakes(&mut selectors, &flag);
+    assert_eq!(frames, ["abcabcab", "cabcde"]);
+    assert_eq!(woken, [false, true]);
+    assert!(sink.poll_ready_unpin(&mut cx).is_ready());
+}
+
+#[tokio::test]
+async fn a_flush_is_woken_when_nothing_waits() {
+    let (_handle, mut selectors, duplex) = new_stream(0);
+    let (mut sink, _stream) = duplex.into_split();
+    // Room for 14 bytes in four items.
+    sink.write_buffer(14 + 4 * HANDLE);
+    let (flag, waker) = flag();
+    let mut cx = Context::from_waker(&waker);
+
+    for _ in 0..4 {
+        sink.start_send_unpin(Bytes::from_static(b"abc")).unwrap();
+    }
+    assert!(sink.poll_flush_unpin(&mut cx).is_pending());
+
+    // Half of the buffer is free after the first frame, but the flush has no use for room.
+    let (frames, woken) = frames_and_wakes(&mut selectors, &flag);
+    assert_eq!(frames, ["abcabcab", "cabc"]);
+    assert_eq!(woken, [false, true]);
+    assert!(sink.poll_flush_unpin(&mut cx).is_ready());
+}
+
+#[tokio::test]
+async fn the_write_buffer_is_four_frames_by_default() {
+    let config = RammuxConfig {
+        frame_limit: NonZeroU16::new(1024).unwrap(),
+        ..CONFIG
+    };
+    let (_handle, _credit, _data, duplex) =
+        crate::stream::new(StreamId::from_be_bytes([0, 0]), true, &config);
+    let (mut sink, _stream) = duplex.into_split();
+    let (_flag, waker) = flag();
+    let mut cx = Context::from_waker(&waker);
+
+    // With its handle, every item counts as 1024 bytes.
+    let item = Bytes::from(vec![0; 1024 - HANDLE]);
+    for _ in 0..4 {
+        assert!(sink.poll_ready_unpin(&mut cx).is_ready());
+        sink.start_send_unpin(item.clone()).unwrap();
+    }
+    assert!(sink.poll_ready_unpin(&mut cx).is_pending());
+
+    // A larger buffer makes room at once.
+    sink.write_buffer(4 * 1024 + 1);
+    assert!(sink.poll_ready_unpin(&mut cx).is_ready());
+}
+
+#[tokio::test]
+async fn the_write_buffer_counts_the_handle_of_every_item() {
+    let (_handle, _selectors, duplex) = new_stream(0);
+    let (mut sink, _stream) = duplex.into_split();
+    sink.write_buffer(4 * (1 + HANDLE));
+    let (_flag, waker) = flag();
+    let mut cx = Context::from_waker(&waker);
+
+    for _ in 0..4 {
+        assert!(sink.poll_ready_unpin(&mut cx).is_ready());
+        sink.start_send_unpin(Bytes::from_static(b"a")).unwrap();
+    }
+    assert!(sink.poll_ready_unpin(&mut cx).is_pending());
+    assert_eq!(sink.stats().unsent, 4);
+}
+
+/// Returns the data frames that the stream yields now.
+fn frames(selectors: &mut Selectors) -> Vec<Bytes> {
+    let mut frames = Vec::new();
+    while let Some(Some((update, _))) = selectors.data.next().now_or_never() {
+        frames.push(update.data);
+    }
+    frames
+}
+
+#[tokio::test]
+async fn a_frame_carries_several_writes() {
+    let (_handle, mut selectors, duplex) = new_stream(0);
+    let (mut sink, _stream) = duplex.into_split();
+    sink.write_buffer(ROOMY);
+    for chunk in ["ab", "cde", "f"] {
+        sink.feed(Bytes::from_static(chunk.as_bytes()))
+            .await
+            .unwrap();
+    }
+    assert_eq!(frames(&mut selectors), ["abcdef"]);
+    assert_eq!(sink.stats().unsent, 0);
+}
+
+#[tokio::test]
+async fn a_frame_ends_inside_a_write() {
+    let (handle, mut selectors, duplex) = new_stream(0);
+    let (mut sink, _stream) = duplex.into_split();
+    sink.write_buffer(ROOMY);
+    for _ in 0..5 {
+        sink.feed(Bytes::from_static(b"abc")).await.unwrap();
+    }
+    // The frame limit is 8 bytes, and the window of 14 bytes has 6 more.
+    assert_eq!(frames(&mut selectors), ["abcabcab", "cabcab"]);
+    assert_eq!(sink.stats().unsent, 1);
+
+    selectors
+        .received(&handle, NonZeroU32::new(8), Data::default(), NO_FINS)
+        .unwrap();
+    assert_eq!(frames(&mut selectors), ["c"]);
+}
+
+#[tokio::test]
+async fn a_large_write_behind_a_small_one_is_cut() {
+    let (_handle, mut selectors, duplex) = new_stream(0);
+    let (mut sink, _stream) = duplex.into_split();
+    sink.write_buffer(ROOMY);
+    sink.feed(Bytes::from_static(b"ab")).await.unwrap();
+    sink.feed(Bytes::from_static(b"cdefghijkl")).await.unwrap();
+    assert_eq!(frames(&mut selectors), ["abcdefgh", "ijkl"]);
+}
+
+#[tokio::test]
+async fn a_frame_from_one_write_is_not_copied() {
+    let (_handle, mut selectors, duplex) = new_stream(0);
+    let (mut sink, _stream) = duplex.into_split();
+    sink.write_buffer(ROOMY);
+    let chunk = Bytes::from_static(b"abcdefghij");
+    sink.feed(chunk.clone()).await.unwrap();
+    sink.feed(Bytes::from_static(b"kl")).await.unwrap();
+
+    let frames = frames(&mut selectors);
+    assert_eq!(frames, ["abcdefgh", "ijkl"]);
+    assert_eq!(frames[0].as_ptr(), chunk.as_ptr());
+}
+
+#[tokio::test]
+async fn fin_write_follows_the_last_write() {
+    let (handle, mut selectors, duplex) = new_stream(0);
+    let (mut sink, _stream) = duplex.into_split();
+    sink.write_buffer(ROOMY);
+    for _ in 0..5 {
+        sink.feed(Bytes::from_static(b"abc")).await.unwrap();
+    }
+    assert!(sink.close().now_or_never().is_none());
+    let syn = ControlFlags {
+        syn: true,
+        ..NO_FINS
+    };
+    assert_eq!(data_updates(&mut selectors), [(8, syn), (6, NO_FINS)]);
+
+    selectors
+        .received(&handle, NonZeroU32::new(8), Data::default(), NO_FINS)
+        .unwrap();
+    assert_eq!(data_updates(&mut selectors), [(1, FIN_WRITE)]);
+    sink.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_writer_that_last_waited_in_a_flush_is_woken_when_nothing_waits() {
+    let (handle, mut selectors, duplex) = new_stream(0);
+    let (mut sink, _stream) = duplex.into_split();
+    // Room for 14 bytes in five items.
+    sink.write_buffer(14 + 5 * HANDLE);
+    let (flag, waker) = flag();
+    let mut cx = Context::from_waker(&waker);
+
+    for _ in 0..5 {
+        sink.start_send_unpin(Bytes::from_static(b"abc")).unwrap();
+    }
+    assert!(sink.poll_ready_unpin(&mut cx).is_pending());
+    assert!(sink.poll_flush_unpin(&mut cx).is_pending());
+
+    // The window of 14 bytes leaves one byte in the sink.
+    let (_, woken) = frames_and_wakes(&mut selectors, &flag);
+    assert_eq!(sink.stats().unsent, 1);
+    assert!(woken.iter().all(|woken| !woken));
+
+    selectors
+        .received(&handle, NonZeroU32::new(8), Data::default(), NO_FINS)
+        .unwrap();
+    let (frames, woken) = frames_and_wakes(&mut selectors, &flag);
+    assert_eq!(frames, ["c"]);
+    assert_eq!(woken, [true]);
+}
+
+#[tokio::test]
+async fn a_writer_that_last_waited_for_room_is_woken_when_half_is_free() {
+    let (_handle, mut selectors, duplex) = new_stream(0);
+    let (mut sink, _stream) = duplex.into_split();
+    // Room for 14 bytes in five items.
+    sink.write_buffer(14 + 5 * HANDLE);
+    let (flag, waker) = flag();
+    let mut cx = Context::from_waker(&waker);
+
+    for _ in 0..5 {
+        sink.start_send_unpin(Bytes::from_static(b"abc")).unwrap();
+    }
+    assert!(sink.poll_flush_unpin(&mut cx).is_pending());
+    assert!(sink.poll_ready_unpin(&mut cx).is_pending());
+
+    // The window of 14 bytes leaves one byte in the sink, so a flush would still wait.
+    frames_and_wakes(&mut selectors, &flag);
+    assert_eq!(sink.stats().unsent, 1);
+    assert!(flag.0.load(Ordering::Relaxed));
+}
+
+#[tokio::test]
+async fn an_abort_drops_every_chunk_that_waits() {
+    let (_, mut selectors, duplex) = new_stream(0);
+    let (mut sink, _stream) = duplex.into_split();
+    sink.write_buffer(ROOMY);
+    for _ in 0..3 {
+        sink.feed(Bytes::from_static(b"abc")).await.unwrap();
+    }
+    assert_eq!(sink.stats().unsent, 9);
+
+    sink.on_close(SinkClose::Abort);
+    assert!(sink.close().now_or_never().is_none());
+    assert_eq!(sink.stats().unsent, 0);
+    let abort = ControlFlags {
+        syn: true,
+        abort: true,
+        ..FIN_WRITE
+    };
+    assert_eq!(data_updates(&mut selectors), [(0, abort)]);
 }
 
 #[tokio::test]

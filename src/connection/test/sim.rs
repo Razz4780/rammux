@@ -320,6 +320,20 @@ impl Rig {
         self.read_bulk(stall_at).await;
     }
 
+    /// Starts a bulk upload like [`Self::bulk_writing`], whose writer does not flush.
+    async fn bulk_feeding(&mut self, write: usize) {
+        let (tx, rx) = oneshot::channel();
+        self.open.send(tx).unwrap();
+        let stream = rx.await.unwrap();
+        let (mut sink, _stream) = stream.into_split();
+        tokio::spawn(async move {
+            let chunk = Bytes::from(vec![5_u8; write]);
+            while sink.feed(chunk.clone()).await.is_ok() {}
+            drop(_stream);
+        });
+        self.read_bulk(None).await;
+    }
+
     /// Starts a bulk upload like [`Self::bulk`], whose writer asks about its reader every 10 ms.
     async fn bulk_watched(&mut self, stall_at: Option<Instant>) -> Arc<Mutex<Watch>> {
         let (tx, rx) = oneshot::channel();
@@ -669,9 +683,46 @@ async fn streams_in_both_directions_complete_with_tiny_windows_and_no_pool(
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_shares_of_streams_follow_the_size_of_their_writes() {
-    // A turn moves one frame, and a frame never holds more than what one write left in the stream.
-    // Streams that compete for the pool therefore split it in proportion to their bytes per write
+async fn the_shares_of_streams_do_not_follow_the_size_of_their_writes() {
+    let mut rig = Rig::new(MBIT, RTT, config());
+    rig.bulk_feeding(16 * 1024).await;
+    rig.bulk_feeding(2 * 1024).await;
+
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let before = (rig.bytes(0), rig.bytes(1));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let (big, small) = (rig.bytes(0) - before.0, rig.bytes(1) - before.1);
+    let ratio = big as f64 / small as f64;
+    assert!((0.9..1.1).contains(&ratio), "big {big} small {small}");
+}
+
+#[rstest::rstest]
+#[case(2 * 1024, 2 * 1024)]
+#[case(64 * 1024, 2 * 1024)]
+#[tokio::test(start_paused = true)]
+async fn the_sink_holds_enough_for_full_frames_with_a_large_frame_limit(
+    #[case] first: usize,
+    #[case] second: usize,
+) {
+    let mut config = config();
+    config.frame_limit = NonZeroU16::new(48 * 1024).unwrap();
+    let mut rig = Rig::new(MBIT, RTT, config);
+    rig.bulk_feeding(first).await;
+    rig.bulk_feeding(second).await;
+
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let before = (rig.bytes(0), rig.bytes(1));
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let (first, second) = (rig.bytes(0) - before.0, rig.bytes(1) - before.1);
+    let ratio = first as f64 / second as f64;
+    assert!((0.9..1.1).contains(&ratio), "first {first} second {second}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_writer_that_flushes_every_small_write_gets_a_smaller_share() {
+    // A flush completes when nothing waits in the sink, so the sink of a writer that flushes after
+    // every write never holds two writes, and its frames are as small as its writes. A turn moves
+    // one frame, so streams that compete for the pool split it in proportion to their bytes per write
     // (as long as that is below the frame limit): a known limit, see TRANSIT_CONTROL.md.
     let mut rig = Rig::new(MBIT, RTT, config());
     rig.bulk_writing(None, 16 * 1024).await;

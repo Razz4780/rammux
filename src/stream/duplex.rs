@@ -54,6 +54,11 @@ impl RammuxDuplex {
     pub fn on_close(&mut self, close: SinkClose) {
         self.sink.on_close(close);
     }
+
+    /// Sets how many bytes the sink holds before it stops taking more, see [`RammuxSink::write_buffer`].
+    pub fn write_buffer(&mut self, bytes: usize) {
+        self.sink.write_buffer(bytes);
+    }
 }
 
 impl fmt::Debug for RammuxDuplex {
@@ -130,8 +135,25 @@ pub enum SinkClose {
 /// [`Sink::poll_flush`] and [`Sink::poll_close`]. The reason is returned as a [`StreamError`].
 ///
 /// After an explicit close completed, writing returns [`StreamError::SinkClosed`]. Flushing and closing
-/// return `Ok`. [`Sink::start_send`] before [`Sink::poll_ready`] returned [`Poll::Ready`] returns
-/// [`StreamError::SinkNotReady`], and the sink can still be used.
+/// return `Ok`. [`Sink::start_send`] on a sink that is full returns [`StreamError::SinkNotReady`],
+/// and the sink can still be used.
+///
+/// # Backpressure
+///
+/// The sink holds the data that was written and not sent yet. It takes more while less than its
+/// [write buffer](Self::write_buffer) waits (four frames by default), and it always takes an item when
+/// nothing waits. Once the sink is full, the task that waits in [`Sink::poll_ready`] is woken when half
+/// of the buffer is free.
+///
+/// Items that wait together are sent together: a frame carries the bytes of as many items as fit in it.
+/// The reader on the other side gets the bytes in order, and not the items as they were written.
+///
+/// [`SinkExt::send`] flushes after every item, and a flush completes when nothing waits, so a writer
+/// that uses it never has more than one item in the sink. Its frames are never larger than its items,
+/// and the stream has nothing to send every time the item is gone. Next to streams that keep their sinks
+/// filled, such a stream gets a smaller share of the connection, and a much smaller one if its items are
+/// smaller than the frame limit. A writer of bulk data should use [`SinkExt::feed`] or [`SinkExt::send_all`],
+/// and flush when the data must go out now.
 ///
 /// # Flushing
 ///
@@ -155,6 +177,25 @@ impl RammuxSink {
     /// Returns where the bytes of the stream are, see [`StreamStats`].
     pub fn stats(&self) -> StreamStats {
         self.shared.lock().stats()
+    }
+
+    /// Sets how many bytes the sink holds before it stops taking more.
+    ///
+    /// The default is four times the frame limit: 64 KiB with the default frame limit.
+    /// [`Sink::poll_ready`] is ready while the items that wait to be sent hold less than this, so the sink
+    /// holds this much and one item on top at most. With 0, the sink takes one item at a time.
+    ///
+    /// An item holds its bytes and its [`Bytes`] handle, which is `size_of::<Bytes>()` bytes.
+    /// Many items of a few bytes therefore fill the buffer mostly with their handles.
+    ///
+    /// This is a local setting, the peer does not see it. A larger buffer lets the writer hand over more
+    /// data every time it runs, at the cost of the memory. A buffer that holds less than a few frames
+    /// of data costs a writer of small items a part of its share: the stream sends frames that are not
+    /// full while its writer brings more.
+    ///
+    /// Once writing is closed, this method does nothing.
+    pub fn write_buffer(&mut self, bytes: usize) {
+        self.shared.lock().outbound.set_write_buffer(bytes);
     }
 
     /// Sets how the sink closes writing, in [`Sink::poll_close`] and when it is dropped.
