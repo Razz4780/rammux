@@ -453,6 +453,13 @@ async fn a_rejected_write_does_not_lose_the_stream() {
     );
 }
 
+/// A write buffer with room for several small items. With the frame limit of 8 bytes,
+/// the default has room for one.
+const ROOMY: usize = 1024;
+
+/// What an item that waits in a sink counts on top of its length.
+const HANDLE: usize = size_of::<Bytes>();
+
 /// A waker that tells whether it was woken.
 fn flag() -> (Arc<Flag>, Waker) {
     let flag = Arc::new(Flag(AtomicBool::new(false)));
@@ -475,7 +482,8 @@ fn frames_and_wakes(selectors: &mut Selectors, flag: &Flag) -> (Vec<Bytes>, Vec<
 async fn the_sink_takes_chunks_until_its_buffer_is_full() {
     let (_handle, mut selectors, duplex) = new_stream(0);
     let (mut sink, _stream) = duplex.into_split();
-    sink.write_buffer(14);
+    // Room for 14 bytes in five items.
+    sink.write_buffer(14 + 5 * HANDLE);
     let (flag, waker) = flag();
     let mut cx = Context::from_waker(&waker);
 
@@ -489,7 +497,7 @@ async fn the_sink_takes_chunks_until_its_buffer_is_full() {
         .unwrap();
     assert!(sink.poll_ready_unpin(&mut cx).is_pending());
 
-    // The first frame leaves 12 bytes, the second one 6 bytes.
+    // The first frame leaves 12 bytes in three items, the second one 6 bytes in one item.
     // The writer is not woken before half of the buffer is free.
     let (frames, woken) = frames_and_wakes(&mut selectors, &flag);
     assert_eq!(frames, ["abcabcab", "cabcde"]);
@@ -501,7 +509,8 @@ async fn the_sink_takes_chunks_until_its_buffer_is_full() {
 async fn a_flush_is_woken_when_nothing_waits() {
     let (_handle, mut selectors, duplex) = new_stream(0);
     let (mut sink, _stream) = duplex.into_split();
-    sink.write_buffer(14);
+    // Room for 14 bytes in four items.
+    sink.write_buffer(14 + 4 * HANDLE);
     let (flag, waker) = flag();
     let mut cx = Context::from_waker(&waker);
 
@@ -519,23 +528,43 @@ async fn a_flush_is_woken_when_nothing_waits() {
 
 #[tokio::test]
 async fn the_write_buffer_is_four_frames_by_default() {
-    let (_handle, _selectors, duplex) = new_stream(0);
+    let config = RammuxConfig {
+        frame_limit: NonZeroU16::new(1024).unwrap(),
+        ..CONFIG
+    };
+    let (_handle, _credit, _data, duplex) =
+        crate::stream::new(StreamId::from_be_bytes([0, 0]), true, &config);
     let (mut sink, _stream) = duplex.into_split();
     let (_flag, waker) = flag();
     let mut cx = Context::from_waker(&waker);
 
-    // The frame limit is 8 bytes. The window of the stream (14 bytes) does not matter.
+    // With its handle, every item counts as 1024 bytes.
+    let item = Bytes::from(vec![0; 1024 - HANDLE]);
     for _ in 0..4 {
         assert!(sink.poll_ready_unpin(&mut cx).is_ready());
-        sink.start_send_unpin(Bytes::from_static(b"abcdefgh"))
-            .unwrap();
+        sink.start_send_unpin(item.clone()).unwrap();
     }
     assert!(sink.poll_ready_unpin(&mut cx).is_pending());
-    assert_eq!(sink.stats().unsent, 32);
 
     // A larger buffer makes room at once.
-    sink.write_buffer(33);
+    sink.write_buffer(4 * 1024 + 1);
     assert!(sink.poll_ready_unpin(&mut cx).is_ready());
+}
+
+#[tokio::test]
+async fn the_write_buffer_counts_the_handle_of_every_item() {
+    let (_handle, _selectors, duplex) = new_stream(0);
+    let (mut sink, _stream) = duplex.into_split();
+    sink.write_buffer(4 * (1 + HANDLE));
+    let (_flag, waker) = flag();
+    let mut cx = Context::from_waker(&waker);
+
+    for _ in 0..4 {
+        assert!(sink.poll_ready_unpin(&mut cx).is_ready());
+        sink.start_send_unpin(Bytes::from_static(b"a")).unwrap();
+    }
+    assert!(sink.poll_ready_unpin(&mut cx).is_pending());
+    assert_eq!(sink.stats().unsent, 4);
 }
 
 /// Returns the data frames that the stream yields now.
@@ -551,6 +580,7 @@ fn frames(selectors: &mut Selectors) -> Vec<Bytes> {
 async fn a_frame_carries_several_writes() {
     let (_handle, mut selectors, duplex) = new_stream(0);
     let (mut sink, _stream) = duplex.into_split();
+    sink.write_buffer(ROOMY);
     for chunk in ["ab", "cde", "f"] {
         sink.feed(Bytes::from_static(chunk.as_bytes()))
             .await
@@ -564,6 +594,7 @@ async fn a_frame_carries_several_writes() {
 async fn a_frame_ends_inside_a_write() {
     let (handle, mut selectors, duplex) = new_stream(0);
     let (mut sink, _stream) = duplex.into_split();
+    sink.write_buffer(ROOMY);
     for _ in 0..5 {
         sink.feed(Bytes::from_static(b"abc")).await.unwrap();
     }
@@ -581,6 +612,7 @@ async fn a_frame_ends_inside_a_write() {
 async fn a_large_write_behind_a_small_one_is_cut() {
     let (_handle, mut selectors, duplex) = new_stream(0);
     let (mut sink, _stream) = duplex.into_split();
+    sink.write_buffer(ROOMY);
     sink.feed(Bytes::from_static(b"ab")).await.unwrap();
     sink.feed(Bytes::from_static(b"cdefghijkl")).await.unwrap();
     assert_eq!(frames(&mut selectors), ["abcdefgh", "ijkl"]);
@@ -590,6 +622,7 @@ async fn a_large_write_behind_a_small_one_is_cut() {
 async fn a_frame_from_one_write_is_not_copied() {
     let (_handle, mut selectors, duplex) = new_stream(0);
     let (mut sink, _stream) = duplex.into_split();
+    sink.write_buffer(ROOMY);
     let chunk = Bytes::from_static(b"abcdefghij");
     sink.feed(chunk.clone()).await.unwrap();
     sink.feed(Bytes::from_static(b"kl")).await.unwrap();
@@ -603,6 +636,7 @@ async fn a_frame_from_one_write_is_not_copied() {
 async fn fin_write_follows_the_last_write() {
     let (handle, mut selectors, duplex) = new_stream(0);
     let (mut sink, _stream) = duplex.into_split();
+    sink.write_buffer(ROOMY);
     for _ in 0..5 {
         sink.feed(Bytes::from_static(b"abc")).await.unwrap();
     }
@@ -624,7 +658,8 @@ async fn fin_write_follows_the_last_write() {
 async fn a_writer_that_last_waited_in_a_flush_is_woken_when_nothing_waits() {
     let (handle, mut selectors, duplex) = new_stream(0);
     let (mut sink, _stream) = duplex.into_split();
-    sink.write_buffer(14);
+    // Room for 14 bytes in five items.
+    sink.write_buffer(14 + 5 * HANDLE);
     let (flag, waker) = flag();
     let mut cx = Context::from_waker(&waker);
 
@@ -651,7 +686,8 @@ async fn a_writer_that_last_waited_in_a_flush_is_woken_when_nothing_waits() {
 async fn a_writer_that_last_waited_for_room_is_woken_when_half_is_free() {
     let (_handle, mut selectors, duplex) = new_stream(0);
     let (mut sink, _stream) = duplex.into_split();
-    sink.write_buffer(14);
+    // Room for 14 bytes in five items.
+    sink.write_buffer(14 + 5 * HANDLE);
     let (flag, waker) = flag();
     let mut cx = Context::from_waker(&waker);
 
@@ -671,6 +707,7 @@ async fn a_writer_that_last_waited_for_room_is_woken_when_half_is_free() {
 async fn an_abort_drops_every_chunk_that_waits() {
     let (_, mut selectors, duplex) = new_stream(0);
     let (mut sink, _stream) = duplex.into_split();
+    sink.write_buffer(ROOMY);
     for _ in 0..3 {
         sink.feed(Bytes::from_static(b"abc")).await.unwrap();
     }

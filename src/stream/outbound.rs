@@ -86,7 +86,7 @@ struct SendQueue {
     chunks: VecDeque<Bytes>,
     /// Sum of the lengths of the chunks.
     bytes: usize,
-    /// The application may write while fewer bytes than this wait, or none at all.
+    /// The application may write while the chunks [hold](Self::held) less than this, or while none waits.
     limit: usize,
 }
 
@@ -103,16 +103,23 @@ impl SendQueue {
         self.bytes == 0
     }
 
+    /// Returns the memory that the waiting chunks hold: their bytes and their handles.
+    ///
+    /// Without the handles, a queue of chunks of one byte would hold many times its limit.
+    fn held(&self) -> usize {
+        self.bytes + self.chunks.len() * size_of::<Bytes>()
+    }
+
     /// Returns whether the application may write another chunk.
     fn has_room(&self) -> bool {
-        self.bytes == 0 || self.bytes < self.limit
+        self.bytes == 0 || self.held() < self.limit
     }
 
     /// Returns whether a writer that waits for room should be woken: half of the room is free.
     ///
     /// A writer woken as soon as there is any room would be woken for every chunk that leaves.
     fn is_low(&self) -> bool {
-        self.bytes <= self.limit / 2
+        self.held() <= self.limit / 2
     }
 
     /// Takes the queue, and leaves an empty one with the same limit.

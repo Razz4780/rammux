@@ -182,13 +182,16 @@ impl RammuxSink {
     /// Sets how many bytes the sink holds before it stops taking more.
     ///
     /// The default is four times the frame limit: 64 KiB with the default frame limit.
-    /// [`Sink::poll_ready`] is ready while fewer bytes than this wait to be sent, so the sink holds
-    /// this much and one item on top at most. With 0, the sink takes one item at a time.
+    /// [`Sink::poll_ready`] is ready while the items that wait to be sent hold less than this, so the sink
+    /// holds this much and one item on top at most. With 0, the sink takes one item at a time.
+    ///
+    /// An item holds its bytes and its [`Bytes`] handle, which is `size_of::<Bytes>()` bytes.
+    /// Many items of a few bytes therefore fill the buffer mostly with their handles.
     ///
     /// This is a local setting, the peer does not see it. A larger buffer lets the writer hand over more
-    /// data every time it runs, at the cost of the memory. A buffer of less than a few frames costs
-    /// a writer of small items a part of its share: the stream sends frames that are not full
-    /// while its writer brings more.
+    /// data every time it runs, at the cost of the memory. A buffer that holds less than a few frames
+    /// of data costs a writer of small items a part of its share: the stream sends frames that are not
+    /// full while its writer brings more.
     ///
     /// Once writing is closed, this method does nothing.
     pub fn write_buffer(&mut self, bytes: usize) {
