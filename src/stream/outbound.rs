@@ -6,7 +6,7 @@ use std::{
     task::{Poll, Waker},
 };
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use futures::task::AtomicWaker;
 use tokio::time::Instant;
 
@@ -75,6 +75,10 @@ pub const DEFAULT_WRITE_BUFFER: usize = 64 * 1024;
 /// every frame: the writer waits for the connection to send the chunk, and the connection waits for
 /// the writer to bring the next one. With a few chunks waiting, the connection sends all that the
 /// peer's credit allows in one go, and the writer brings several chunks when it is woken.
+///
+/// The queue hands out bytes, not chunks, so that a frame is as large for a stream that writes
+/// small chunks as for any other. A turn in the queue for the pool is one frame, and a frame
+/// of one small chunk would waste most of the turn.
 struct SendQueue {
     chunks: VecDeque<Bytes>,
     /// Sum of the lengths of the chunks.
@@ -119,24 +123,36 @@ impl SendQueue {
         self.chunks.push_back(chunk);
     }
 
-    /// Returns the length of the first chunk, 0 if there is none.
-    fn front_len(&self) -> usize {
-        self.chunks.front().map_or(0, Bytes::len)
-    }
-
-    /// Takes `len` bytes from the first chunk, which has at least as many.
+    /// Takes the first `len` bytes, which the queue has.
+    ///
+    /// Bytes of one chunk are not copied. Bytes of several chunks are copied into one buffer.
     fn take(&mut self, len: usize) -> Bytes {
+        self.bytes -= len;
         let front = self
             .chunks
             .front_mut()
             .expect("there is a chunk to take from");
-        let taken = if front.len() == len {
-            self.chunks.pop_front().expect("the queue has a front")
-        } else {
-            front.split_to(len)
-        };
-        self.bytes -= len;
-        taken
+        if front.len() > len {
+            return front.split_to(len);
+        }
+        if front.len() == len {
+            return self.chunks.pop_front().expect("the queue has a front");
+        }
+        let mut joined = BytesMut::with_capacity(len);
+        while joined.len() < len {
+            let front = self
+                .chunks
+                .front_mut()
+                .expect("the queue has the bytes to take");
+            let part = front.len().min(len - joined.len());
+            joined.extend_from_slice(&front[..part]);
+            if part == front.len() {
+                self.chunks.pop_front();
+            } else {
+                front.advance(part);
+            }
+        }
+        joined.freeze()
     }
 
     fn clear(&mut self) {
@@ -378,10 +394,7 @@ impl OutboundTraffic {
                 writer,
                 flushing,
             } => {
-                let Some(len) = self
-                    .ledger
-                    .plan(ctx, ready_data.bytes, ready_data.front_len())
-                else {
+                let Some(len) = self.ledger.plan(ctx, ready_data.bytes) else {
                     return Poll::Pending;
                 };
                 let chunk = ready_data.take(len);
@@ -406,10 +419,7 @@ impl OutboundTraffic {
                 let chunk = if ready_data.is_empty() {
                     Bytes::new()
                 } else {
-                    let Some(len) = self
-                        .ledger
-                        .plan(ctx, ready_data.bytes, ready_data.front_len())
-                    else {
+                    let Some(len) = self.ledger.plan(ctx, ready_data.bytes) else {
                         return Poll::Pending;
                     };
                     let chunk = ready_data.take(len);
@@ -579,9 +589,8 @@ struct Ledger {
 
 impl Ledger {
     /// Decides how many of the `waiting` bytes the stream sends now, and accounts for them.
-    /// The first `chunk` of them can go into one frame.
     ///
-    /// With `base_room = max(0, B - unacked)` and `full = min(frame_limit, chunk)`:
+    /// With `base_room = max(0, B - unacked)` and `full = min(frame_limit, waiting)`:
     ///
     /// 1. Nothing waits: nothing to send.
     /// 2. `full` fits in the base window: send it, no turn needed.
@@ -603,7 +612,7 @@ impl Ledger {
     ///
     /// A frame is whatever fits. Waiting for a whole frame would let residue of credit, a small
     /// pool or a small window block a stream that has room.
-    fn plan(&mut self, ctx: &mut Ctx<'_>, waiting: usize, chunk: usize) -> Option<usize> {
+    fn plan(&mut self, ctx: &mut Ctx<'_>, waiting: usize) -> Option<usize> {
         let waiting = waiting as u64;
         if waiting == 0 {
             ctx.flow.pass_turn(ctx.me);
@@ -617,8 +626,7 @@ impl Ledger {
         }
 
         let base_room = self.window.base_room();
-        // A frame carries bytes of one chunk.
-        let full = self.frame_limit.min(chunk as u64);
+        let full = self.frame_limit.min(waiting);
         if base_room >= full {
             self.window.add(&mut ctx.flow.tx_pool, full);
             return Some(to_len(full));

@@ -102,7 +102,7 @@ impl RammuxConfig {
 
     /// Sets the largest allowed frame payload, in bytes.
     ///
-    /// Larger writes are split into several frames.
+    /// Larger writes are split into several frames, and smaller writes that wait together share a frame.
     ///
     /// Default: 16 KiB. Must be the same on both sides.
     pub const fn with_frame_limit(mut self, frame_limit: NonZeroU16) -> Self {

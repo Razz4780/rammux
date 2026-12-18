@@ -144,9 +144,13 @@ pub enum SinkClose {
 /// [write buffer](Self::write_buffer) waits (64 KiB by default), and it always takes an item when nothing waits.
 /// Once the sink is full, the task that waits in [`Sink::poll_ready`] is woken when half of the buffer is free.
 ///
+/// Items that wait together are sent together: a frame carries the bytes of as many items as fit in it.
+/// The reader on the other side gets the bytes in order, and not the items as they were written.
+///
 /// [`SinkExt::send`] flushes after every item, and a flush completes when nothing waits, so a writer
-/// that uses it never has more than one item in the sink. A writer of many small items does less work
-/// with [`SinkExt::feed`] or [`SinkExt::send_all`].
+/// that uses it never has more than one item in the sink. Every item is then a frame of its own.
+/// A writer of items smaller than the frame limit should use [`SinkExt::feed`] or [`SinkExt::send_all`]:
+/// it does less work, and it gets the same share of the connection as a stream that writes large items.
 ///
 /// # Flushing
 ///
