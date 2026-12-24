@@ -60,6 +60,10 @@ pub struct RammuxCodec<IO> {
     decoder: DecoderState,
     frame_limit: NonZeroU16,
     clock: Clock,
+    /// Elapses when the peer was silent for [`Self::inbound_frame_timeout`].
+    ///
+    /// Every read that brings bytes moves it, whether or not the bytes complete a frame:
+    /// a frame that arrives in pieces over a slow transport is not silence.
     inbound_frame_sleep: Pin<Box<Sleep>>,
     inbound_frame_timeout: Duration,
 }
@@ -112,6 +116,9 @@ where
                         0 => break Poll::Ready(Some(Err(io::ErrorKind::UnexpectedEof.into()))),
                         n => *filled += n,
                     }
+                    self.inbound_frame_sleep
+                        .as_mut()
+                        .reset(crate::deadline(self.inbound_frame_timeout));
                     if *filled < *need {
                         continue;
                     }
@@ -176,6 +183,9 @@ where
                     }
 
                     *filled += read;
+                    self.inbound_frame_sleep
+                        .as_mut()
+                        .reset(crate::deadline(self.inbound_frame_timeout));
                     if *filled == buffer.as_slice().len() {
                         // SAFETY: the whole buffer was filled by the reads.
                         let data = unsafe { std::mem::take(buffer).assume_init() };
@@ -201,18 +211,11 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        match this.poll_next_frame(cx) {
-            Poll::Pending => {
-                std::task::ready!(this.inbound_frame_sleep.poll_unpin(cx));
-                Poll::Ready(Some(Err(ErrorKind::Io(io::ErrorKind::TimedOut.into()))))
-            },
-            Poll::Ready(result) => {
-                this.inbound_frame_sleep
-                    .as_mut()
-                    .reset(crate::deadline(this.inbound_frame_timeout));
-                Poll::Ready(result)
-            },
+        if let Poll::Ready(result) = this.poll_next_frame(cx) {
+            return Poll::Ready(result);
         }
+        std::task::ready!(this.inbound_frame_sleep.poll_unpin(cx));
+        Poll::Ready(Some(Err(ErrorKind::Io(io::ErrorKind::TimedOut.into()))))
     }
 }
 
@@ -579,6 +582,91 @@ mod tests {
     #[tokio::test]
     async fn clean_eof() {
         assert!(decode(&[]).await.is_none());
+    }
+
+    /// Polls the codec once, and asserts that it has no frame yet.
+    fn assert_pending<IO: AsyncRead + Unpin>(codec: &mut RammuxCodec<IO>) {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(codec.poll_next_unpin(&mut cx).is_pending());
+    }
+
+    /// Asserts that the codec gave up on the peer.
+    fn assert_timed_out(result: Option<Result<DecodedFrame, ErrorKind>>) {
+        let error = result.unwrap().unwrap_err();
+        assert!(
+            matches!(&error, ErrorKind::Io(e) if e.kind() == io::ErrorKind::TimedOut),
+            "{error}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_times_out() {
+        let (_writer, reader) = tokio::io::duplex(256);
+        let start = Instant::now();
+        assert_timed_out(codec(reader).next().await);
+        assert_eq!(Instant::now() - start, Duration::from_secs(1));
+    }
+
+    /// The timeout is for silence. Bytes that arrive slowly are not silence, however long a frame takes.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_that_arrives_in_pieces_does_not_time_out() {
+        let (mut writer, reader) = tokio::io::duplex(256);
+        let mut codec = codec(reader);
+        let bytes = [0x00, 0x10, 0, 1, 0, 4, 1, 2, 3, 4];
+        let (last, rest) = bytes.split_last().unwrap();
+        let start = Instant::now();
+        for byte in rest {
+            writer.write_all(&[*byte]).await.unwrap();
+            assert_pending(&mut codec);
+            // Most of the timeout passes between the bytes, so the frame takes many timeouts to arrive.
+            tokio::time::advance(Duration::from_millis(900)).await;
+        }
+        assert!(Instant::now() - start > Duration::from_secs(1));
+        writer.write_all(&[*last]).await.unwrap();
+        let Some(Ok(DecodedFrame::Frame(frame))) = codec.next().await else {
+            panic!("expected a frame");
+        };
+        assert_eq!(frame.data.as_ref(), &[1, 2, 3, 4]);
+    }
+
+    /// A peer that goes silent in the middle of a frame is as silent as one that goes silent between frames.
+    #[rstest]
+    #[case::in_the_flags(&[0x00])]
+    #[case::in_the_header(&[0x00, 0x10, 0, 1, 0])]
+    #[case::in_the_payload(&[0x00, 0x10, 0, 1, 0, 4, 1, 2])]
+    #[tokio::test(start_paused = true)]
+    async fn silence_in_the_middle_of_a_frame_times_out(#[case] bytes: &[u8]) {
+        let (mut writer, reader) = tokio::io::duplex(256);
+        let mut codec = codec(reader);
+        tokio::time::advance(Duration::from_millis(900)).await;
+        writer.write_all(bytes).await.unwrap();
+        assert_pending(&mut codec);
+
+        let silent_since = Instant::now();
+        tokio::time::advance(Duration::from_millis(999)).await;
+        assert_pending(&mut codec);
+        assert_timed_out(codec.next().await);
+        assert_eq!(Instant::now() - silent_since, Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_restarts_the_timeout() {
+        let (mut writer, reader) = tokio::io::duplex(256);
+        let mut codec = codec(reader);
+        tokio::time::advance(Duration::from_millis(900)).await;
+        writer
+            .write_all(&[0x00, 0x08, 0, 1, 0, 0, 0, 1])
+            .await
+            .unwrap();
+        let Some(Ok(DecodedFrame::Frame(..))) = codec.next().await else {
+            panic!("expected a frame");
+        };
+
+        let received_at = Instant::now();
+        tokio::time::advance(Duration::from_millis(999)).await;
+        assert_pending(&mut codec);
+        assert_timed_out(codec.next().await);
+        assert_eq!(Instant::now() - received_at, Duration::from_secs(1));
     }
 
     #[tokio::test]
