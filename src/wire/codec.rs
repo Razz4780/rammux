@@ -290,7 +290,7 @@ mod tests {
     use std::{
         io,
         num::{NonZeroU16, NonZeroU32},
-        pin::Pin,
+        pin::{Pin, pin},
         sync::{Arc, Mutex},
         task::{Context, Poll},
         time::Duration,
@@ -768,7 +768,7 @@ mod tests {
                 },
             ]
         };
-        let mut send = Box::pin(async {
+        let mut send = pin!(async {
             for frame in sent() {
                 codec.feed(frame).await.unwrap();
             }
